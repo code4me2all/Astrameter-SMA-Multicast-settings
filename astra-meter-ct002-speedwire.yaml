@@ -1,0 +1,288 @@
+substitutions:
+  name: astra-meter-ct002-speedwire
+  friendly_name: Astra Meter CT002 SMA speedwire
+
+packages:
+  esphome.bluetooth-proxy: "github://esphome/bluetooth-proxies/wt32/wt32-eth01.yaml@main"
+
+esphome:
+  name: ${name}
+  name_add_mac_suffix: false
+  friendly_name: ${friendly_name}
+
+api:
+  encryption:
+    key: ••••••••
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      CONFIG_LWIP_IGMP: "y"
+
+
+ethernet:
+  type: LAN8720
+  mdc_pin: GPIO23
+  mdio_pin: GPIO18
+  clk:
+    mode: CLK_EXT_IN
+    pin: 0
+  phy_addr: 1
+  power_pin: GPIO16
+  manual_ip:
+    static_ip: 172.31.66.253
+    gateway: 172.31.66.1
+    subnet: 255.255.255.0
+    dns1: 172.31.66.1
+    
+  
+
+logger:
+  level: NONE
+  logs:
+    udp: NONE
+    component: NONE
+    sensor: NONE
+    sma: NONE
+
+ota:
+  - platform: esphome
+
+external_components:
+
+  - source: github://tomquist/astrameter@2.5.0
+    components: [ct002]
+
+  - source: github://code4me2all/esphome-udp-sma-multicast-astrameter@main
+    components: [udp]   
+
+http_request:
+  timeout: 60s
+
+
+udp:
+  listen_address: 239.12.255.254
+  port: 9522
+
+  on_receive:
+    then:
+      - lambda: |-
+          static uint32_t packet_count = 0;
+          packet_count++;
+
+          ESP_LOGI("sma", "==================================");
+          ESP_LOGI("sma", "UDP PAKET #%u EMPFANGEN", packet_count);
+          ESP_LOGI("sma", "Paketlaenge: %u Bytes",
+                   (unsigned)data.size());
+
+          // 1. Vollständigen Paketheader ausgeben
+          ESP_LOGI("sma", "HEADER:");
+
+          for (size_t i = 0; i < data.size() && i < 32; i++) {
+            ESP_LOGI("sma", "Byte[%02u] = 0x%02X",
+                     (unsigned)i, data[i]);
+          }
+
+          // 2. Vollständigen HEX-Dump erstellen
+          ESP_LOGI("sma", "HEX-DUMP:");
+
+          char hex[768];
+
+          for (size_t i = 0; i < data.size(); i += 32) {
+            size_t pos = 0;
+            size_t end = (i + 32 < data.size()) ?
+                         i + 32 : data.size();
+
+            for (size_t j = i; j < end; j++) {
+              pos += snprintf(hex + pos, sizeof(hex) - pos,
+                              "%02X ", data[j]);
+            }
+
+            ESP_LOGI("sma", "%03u: %s", (unsigned)i, hex);
+          }
+
+          // 3. Paketlänge prüfen
+          if (data.size() < 36) {
+            ESP_LOGE("sma", "FEHLER: Paket zu kurz!");
+            return;
+          }
+
+          // 4. SMA-Header prüfen
+          if (data[0] != 'S' ||
+              data[1] != 'M' ||
+              data[2] != 'A' ||
+              data[3] != 0x00) {
+
+            ESP_LOGE("sma", "FEHLER: Kein SMA-Header!");
+            return;
+          }
+
+          ESP_LOGI("sma", "SMA-HEADER OK");
+
+          // 5. Protocol-ID prüfen
+          ESP_LOGI("sma", "Protocol-ID: %02X %02X",
+                   data[16], data[17]);
+
+          if (data[16] != 0x60 || data[17] != 0x69) {
+            ESP_LOGE("sma", "FEHLER: Protocol-ID nicht 0x6069!");
+            return;
+          }
+
+          ESP_LOGI("sma", "PROTOCOL-ID OK");
+
+          // 6. Messwerte vorbereiten
+          auto read_uint32 = [&](size_t offset) -> uint32_t {
+            return ((uint32_t)data[offset] << 24) |
+                   ((uint32_t)data[offset + 1] << 16) |
+                   ((uint32_t)data[offset + 2] << 8) |
+                   ((uint32_t)data[offset + 3]);
+          };
+
+          float values[6] = {0, 0, 0, 0, 0, 0};
+          bool found[6] = {false, false, false, false, false, false};
+
+          const char *names[6] = {
+            "L1 Bezug", "L1 Einspeisung",
+            "L2 Bezug", "L2 Einspeisung",
+            "L3 Bezug", "L3 Einspeisung"
+          };
+
+          // 7. OBIS-Daten untersuchen
+          ESP_LOGI("sma", "BEGINNE OBIS-SUCHE");
+
+          for (size_t i = 28; i + 8 <= data.size(); i += 4) {
+
+            ESP_LOGV("sma",
+                     "OBIS-Kandidat Offset %u: %02X %02X %02X %02X | Wert %02X %02X %02X %02X",
+                     (unsigned)i,
+                     data[i], data[i+1], data[i+2], data[i+3],
+                     data[i+4], data[i+5], data[i+6], data[i+7]);
+
+            // Ursprüngliches OBIS-Muster
+            if (data[i] == 0x00 &&
+                data[i+2] == 0x04 &&
+                data[i+3] == 0x00) {
+
+              ESP_LOGI("sma",
+                       "OBIS-MUSTER GEFUNDEN bei Offset %u",
+                       (unsigned)i);
+
+              uint32_t raw = read_uint32(i + 4);
+              ESP_LOGI("sma", "OBIS-ID: %02X | RAW: %u (0x%08X)",
+                       data[i+1], (unsigned)raw,
+                       (unsigned)raw);
+
+              int index = -1;
+
+              switch (data[i+1]) {
+                case 0x15: index = 0; break;
+                case 0x16: index = 1; break;
+                case 0x29: index = 2; break;
+                case 0x2A: index = 3; break;
+                case 0x3D: index = 4; break;
+                case 0x3E: index = 5; break;
+              }
+
+              if (index >= 0) {
+                values[index] = raw / 10.0f;
+                found[index] = true;
+
+                ESP_LOGI("sma",
+                         "MESSWERT ERKANNT: %s = %.1f W",
+                         names[index], values[index]);
+              } else {
+                ESP_LOGW("sma",
+                         "Unbekannte OBIS-Kennung: %02X",
+                         data[i+1]);
+              }
+            }
+          }
+
+          // 8. Zusammenfassung
+          ESP_LOGI("sma", "========== AUSWERTUNG ==========");
+
+          for (int i = 0; i < 6; i++) {
+            ESP_LOGI("sma", "%s: %s",
+                     names[i], found[i] ? "GEFUNDEN" : "FEHLT");
+          }
+
+          // 9. Sensoren aktualisieren
+          if (found[0] && found[1]) {
+            float power = values[0] - values[1];
+            id(grid_l1).publish_state(power);
+            ESP_LOGI("sma", "SENSOR L1 AKTUALISIERT: %.1f W", power);
+          } else {
+            ESP_LOGW("sma", "SENSOR L1 NICHT AKTUALISIERT");
+          }
+
+          if (found[2] && found[3]) {
+            float power = values[2] - values[3];
+            id(grid_l2).publish_state(power);
+            ESP_LOGI("sma", "SENSOR L2 AKTUALISIERT: %.1f W", power);
+          } else {
+            ESP_LOGW("sma", "SENSOR L2 NICHT AKTUALISIERT");
+          }
+
+          if (found[4] && found[5]) {
+            float power = values[4] - values[5];
+            id(grid_l3).publish_state(power);
+            ESP_LOGI("sma", "SENSOR L3 AKTUALISIERT: %.1f W", power);
+          } else {
+            ESP_LOGW("sma", "SENSOR L3 NICHT AKTUALISIERT");
+          }
+
+          ESP_LOGI("sma", "========== ENDE PAKET ==========");
+
+
+sensor:
+  - platform: template
+    name: "SMA Leistung L1"
+    id: grid_l1
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 1
+
+  - platform: template
+    name: "SMA Leistung L2"
+    id: grid_l2
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 1
+
+  - platform: template
+    name: "SMA Leistung L3"
+    id: grid_l3
+    unit_of_measurement: "W"
+    device_class: power
+    state_class: measurement
+    accuracy_decimals: 1
+
+
+ct002:
+  id: ct002_main
+  power_sensor_l1: grid_l1
+  power_sensor_l2: grid_l2
+  power_sensor_l3: grid_l3
+  ct_type: HME-4
+  active_control: false
+  consumer_ttl: 60s
+  balancer:
+    max_correction_per_step: 500
+    error_boost_threshold: 750
+    pace_base_step: 0
+    import_trim_w: 0
+    min_efficient_power: 400
+  dashboard:
+    controls: true
+  bluetooth: false
+  
+  marstek_registration:
+    base_url: https://eu.hamedata.com
+    mailbox: max.mustermann@mail.com
+    password: !secret marstek_password
+    device_type: ct002
+    timezone: Europe/Vienna 
